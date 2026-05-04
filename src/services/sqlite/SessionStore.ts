@@ -1421,14 +1421,18 @@ export class SessionStore {
 
   getObservationsByIds(
     ids: number[],
-    options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; project?: string; type?: string | string[]; concepts?: string | string[]; files?: string | string[] } = {}
+    options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; offset?: number; project?: string; type?: string | string[]; concepts?: string | string[]; files?: string | string[] } = {}
   ): ObservationSearchResult[] {
     if (ids.length === 0) return [];
 
     const { orderBy = 'date_desc', limit, project, type, concepts, files } = options;
+    const offset = Number(options.offset) || 0;
     const preserveIdOrder = orderBy === 'relevance';
     const orderClause = preserveIdOrder ? '' : `ORDER BY created_at_epoch ${orderBy === 'date_asc' ? 'ASC' : 'DESC'}`;
-    const limitClause = limit ? `LIMIT ${limit}` : '';
+    // Skip SQL pagination for relevance: ids carry Chroma's ranking which SQL can't preserve.
+    // Apply offset/limit in JS after re-mapping rows to ids order.
+    const useSqlPagination = !preserveIdOrder && (limit !== undefined || offset > 0);
+    const limitClause = useSqlPagination ? 'LIMIT ? OFFSET ?' : '';
 
     const placeholders = ids.map(() => '?').join(',');
     const params: any[] = [...ids];
@@ -1474,6 +1478,10 @@ export class SessionStore {
       ? `WHERE id IN (${placeholders}) AND ${additionalConditions.join(' AND ')}`
       : `WHERE id IN (${placeholders})`;
 
+    if (useSqlPagination) {
+      params.push(limit ?? Number.MAX_SAFE_INTEGER, offset);
+    }
+
     const stmt = this.db.prepare(`
       SELECT *
       FROM observations
@@ -1486,7 +1494,9 @@ export class SessionStore {
     if (!preserveIdOrder) return rows;
 
     const rowMap = new Map(rows.map(r => [r.id, r]));
-    return ids.map(id => rowMap.get(id)).filter((r): r is ObservationSearchResult => !!r);
+    const ordered = ids.map(id => rowMap.get(id)).filter((r): r is ObservationSearchResult => !!r);
+    if (offset === 0 && limit === undefined) return ordered;
+    return ordered.slice(offset, limit !== undefined ? offset + limit : undefined);
   }
 
   getSummaryForSession(memorySessionId: string): {
